@@ -132,70 +132,159 @@ class VolumeOctreeObject:
 
 class VolumeOctree:
     """
-    An octree for managing objects with a volume.
+    An octree for managing objects with a volume, e.g. triangles or line segments.
+
+    Each object is indexed by its axis-aligned bounding box expanded by the tolerance.
+    An object is stored in the deepest octree node whose box fully contains that
+    expanded bounding box, so any object within tolerance of a query point is stored
+    in a node on the path from the root to the leaf containing the point. Searching
+    only that path therefore finds every candidate object; no object is missed
+    because the point lies in a different octant to the object's vertices.
+
+    Objects must provide points() returning the list of vertex coordinates and
+    distance(pt, tol) returning the distance from pt to the object, or math.inf
+    if it is not within tol.
     """
 
-    def __init__(self, bounding_box, tolerance=1e-08, depth=0):
-        self._bounding_box = bounding_box
-        self._centre = div(add(bounding_box[0], bounding_box[1]), 2)
+    def __init__(self, bounding_box, tolerance=1e-08, depth=0, max_depth=12, max_objects=16):
+        """
+        :param bounding_box: [minimum, maximum] coordinates of the region to subdivide.
+            Objects outside it are still found, but are not subdivided so search more slowly.
+        :param tolerance: Distance within which a point is considered to be on an object.
+        :param depth: Depth of this node in the tree, 0 for the root.
+        :param max_depth: Maximum depth of the tree.
+        :param max_objects: Number of objects a leaf holds before it is subdivided.
+        """
+        self._bounding_box = [list(bounding_box[0]), list(bounding_box[1])]
+        self._centre = div(add(self._bounding_box[0], self._bounding_box[1]), 2)
         self._tolerance = tolerance
-        self._objects = {}
-        self._children = {}
         self._depth = depth
+        self._max_depth = max_depth
+        self._max_objects = max_objects
+        # List of (minimum, maximum, object) with the expanded object bounding box.
+        self._objects = []
+        # None while a leaf, otherwise a dict of child index to VolumeOctree.
+        self._children = None
 
     def _child_index_lookup(self, x):
-        switch = [0 if x[i] < c_i else 1 for i, c_i in enumerate(self._centre)]
-        return sum([2**i * s for i, s in enumerate(switch)])
+        return sum(1 << i for i, c_i in enumerate(self._centre) if x[i] >= c_i)
 
     def _sub_bounding_box(self, index):
-        masks = [2**i for i in range(len(self._centre))]
-        p = [self._bounding_box[0 if index & m == 0 else 1][i] for i, m in enumerate(masks)]
-        return [[min(i) for i in zip(p, self._centre)], [max(i) for i in zip(p, self._centre)]]
+        minimum = [self._centre[i] if index & (1 << i) else self._bounding_box[0][i] for i in range(len(self._centre))]
+        maximum = [self._bounding_box[1][i] if index & (1 << i) else self._centre[i] for i in range(len(self._centre))]
+        return [minimum, maximum]
+
+    def _child_index_containing(self, minimum, maximum):
+        """
+        Get the index of the child octant that fully contains the given box, or None
+        if the box straddles a dividing plane or extends outside this node.
+        """
+        if any(minimum[i] < self._bounding_box[0][i] or maximum[i] > self._bounding_box[1][i] for i in range(len(minimum))):
+            return None
+
+        index = 0
+        for i, c_i in enumerate(self._centre):
+            if minimum[i] >= c_i:
+                index |= 1 << i
+            elif maximum[i] >= c_i:
+                return None
+
+        return index
+
+    def _object_bounds(self, obj):
+        pts = obj.points()
+        tol = self._tolerance
+        minimum = [min(c) - tol for c in zip(*pts)]
+        maximum = [max(c) + tol for c in zip(*pts)]
+        return minimum, maximum
 
     def insert_object(self, obj):
-        indices = [self._child_index_lookup(pt) for pt in obj.points()]
-        if len(set(indices)) == 1:
-            required_child = indices[0]
-            if required_child not in self._children:
-                self._children[required_child] = VolumeOctree(self._sub_bounding_box(required_child), self._tolerance, depth=self._depth + 1)
-            # if self._children is None:
-            #     self._children = [VolumeOctree(self._sub_bounding_box(i), self._tolerance, depth=self._depth + 1) for i in range(2**len(self._centre))]
+        """
+        Insert an object into the octree.
 
-            self._children[required_child].insert_object(obj)
-        else:
-            for i in set(indices):
-                if i not in self._objects:
-                    self._objects[i] = []
-                self._objects[i].append(obj)
+        :param obj: Object following the VolumeOctreeObject interface.
+        """
+        minimum, maximum = self._object_bounds(obj)
+        self._insert(minimum, maximum, obj)
+
+    def _insert(self, minimum, maximum, obj):
+        if self._children is not None:
+            index = self._child_index_containing(minimum, maximum)
+            if index is not None:
+                self._get_or_create_child(index)._insert(minimum, maximum, obj)
+                return
+
+        self._objects.append((minimum, maximum, obj))
+        if self._children is None and len(self._objects) > self._max_objects and self._depth < self._max_depth:
+            self._split()
+
+    def _get_or_create_child(self, index):
+        if index not in self._children:
+            self._children[index] = VolumeOctree(self._sub_bounding_box(index), self._tolerance, depth=self._depth + 1,
+                                                 max_depth=self._max_depth, max_objects=self._max_objects)
+        return self._children[index]
+
+    def _split(self):
+        self._children = {}
+        objects = self._objects
+        self._objects = []
+        for minimum, maximum, obj in objects:
+            index = self._child_index_containing(minimum, maximum)
+            if index is None:
+                self._objects.append((minimum, maximum, obj))
+            else:
+                self._get_or_create_child(index)._insert(minimum, maximum, obj)
+
+    def _candidates(self, x):
+        """
+        Generator of objects whose expanded bounding box contains x.
+        """
+        node = self
+        while node is not None:
+            for minimum, maximum, obj in node._objects:
+                if all(minimum[i] <= x[i] <= maximum[i] for i in range(len(x))):
+                    yield obj
+
+            node = node._children.get(node._child_index_lookup(x)) if node._children else None
 
     def find_object(self, x):
         """
-        Find the closest existing object with |x - ox| < tolerance.
+        Find the nearest object within tolerance of x.
+
         :param x: Coordinates in a list.
         :return: Nearest object or None.
         """
-        octant_index = self._child_index_lookup(x)
-        target = self._children[octant_index].find_object(x) if octant_index in self._children else None
+        nearest_distance = math.inf
+        nearest_object = None
+        for obj in self._candidates(x):
+            d = obj.distance(x, self._tolerance)
+            if d < self._tolerance and d < nearest_distance:
+                nearest_distance = d
+                nearest_object = obj
 
-        if target is not None:
-            return target
+        return nearest_object
 
-        distances = [obj.distance(x, self._tolerance) for obj in self._objects.get(octant_index, [])]
-        index = next((i for i, x in enumerate(distances) if x < self._tolerance), None)
-        if index is not None:
-            return self._objects[octant_index][index]
+    def find_objects(self, x):
+        """
+        Find all objects within tolerance of x, nearest first.
 
-        return None  # self._children[octant_index].find_object(x) if octant_index in self._children else None
+        :param x: Coordinates in a list.
+        :return: List of objects.
+        """
+        found = []
+        for obj in self._candidates(x):
+            d = obj.distance(x, self._tolerance)
+            if d < self._tolerance:
+                found.append((d, len(found), obj))
+
+        return [obj for _, _, obj in sorted(found)]
 
     def __repr__(self):
-        indent = [' '] * 2 * self._depth
-        indent = ''.join(indent)
-
-        objects_len = ', '.join([f'{o}: {len(self._objects[o])}' for o in self._objects])
+        indent = '  ' * self._depth
         if self._children is None:
-            return f'{indent}leaf {self._centre} [{objects_len}]\n'
+            return f'{indent}leaf {self._centre} [{len(self._objects)}]\n'
 
-        return f'{indent}{self._centre} [{objects_len}]- \n' + ''.join([f'{self._children[c]}' for c in self._children])
+        return f'{indent}{self._centre} [{len(self._objects)}]- \n' + ''.join([f'{self._children[c]}' for c in sorted(self._children)])
 
 
 def define_bounding_box():
