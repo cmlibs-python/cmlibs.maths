@@ -143,6 +143,25 @@ class VolumeOctreeTestCase(unittest.TestCase):
         o.insert_object(t)
         self.assertIs(t, o.find_object([2.2, 2.2, 2.05]))
 
+    def test_objects_crossing_dividing_planes_do_not_pile_up(self):
+        # A grid of small triangles in the plane z = 0.5, which is the octree's dividing plane, so every
+        # triangle crosses it. A query should only have to look at the triangles near the point.
+        o = VolumeOctree([[0.0, 0.0, 0.0], [1.0, 1.0, 1.0]], tolerance=0.001)
+        n = 50
+        for i in range(n):
+            for j in range(n):
+                x, y = i / n, j / n
+                o.insert_object(_Triangle(i * n + j, [[x, y, 0.49], [x + 0.02, y, 0.51], [x, y + 0.02, 0.5]]))
+
+        # Number of entries the search scans: those in the leaf containing the point.
+        x = [0.501, 0.501, 0.5]
+        node = o
+        while node._children is not None:
+            node = node._children[node._child_index_lookup(x)]
+        self.assertLess(len(node._objects), 50)
+        # A point on the triangle starting at (0.5, 0.5).
+        self.assertEqual(25 * n + 25, o.find_object([0.505, 0.505, 0.4975]).identifier())
+
     def test_matches_brute_force(self):
         rng = random.Random(1234)
         tol = 0.02
