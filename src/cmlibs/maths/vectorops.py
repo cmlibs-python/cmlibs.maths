@@ -28,6 +28,14 @@ def set_magnitude(v, mag):
     return mult(v, scale)
 
 
+def set_magnitude_zero(v, mag):
+    """Return a vector of magnitude mag, or a copy of v if its length is zero."""
+    length = magnitude(v)
+    if length == 0:
+        return list(v)
+    return mult(v, mag / length)
+
+
 def add(u, v):
     return [u_i + v_i for u_i, v_i in zip(u, v)]
 
@@ -96,6 +104,14 @@ def elmult(u, v):
 
 def normalize(v):
     return div(v, magnitude(v))
+
+
+def normalize_zero(v):
+    """Return a unit vector, or a copy of v if its length is zero."""
+    length = magnitude(v)
+    if length == 0:
+        return list(v)
+    return div(v, length)
 
 
 def cross(u, v):
